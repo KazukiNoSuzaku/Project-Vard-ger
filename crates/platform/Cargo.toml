@@ -1,0 +1,15 @@
+[package]
+name = "vardoger-platform"
+description = "DesktopBackend trait (capture, input, physical-input monitor, HUD) and MockBackend."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vardoger-core.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
