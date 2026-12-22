@@ -361,3 +361,24 @@ impl Drop for MacInjector {
         let _ = self.release_all();
     }
 }
+
+/// Post an untagged left click at `at` through a HID-system-state source: the most
+/// hardware-like input another process could forge. Only for adversarial self-tests;
+/// see [`crate::adversary`].
+pub(crate) fn post_forged_click(at: Point) -> Result<()> {
+    MacInjector::require_accessibility()?;
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .ok_or_else(|| backend_err("could not create a HID event source"))?;
+    let p = cg_point(at);
+    for ty in [
+        CGEventType::MouseMoved,
+        CGEventType::LeftMouseDown,
+        CGEventType::LeftMouseUp,
+    ] {
+        let e = CGEvent::new_mouse_event(Some(&source), ty, p, CGMouseButton::Left)
+            .ok_or_else(|| backend_err("could not create a mouse event"))?;
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&e));
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    Ok(())
+}

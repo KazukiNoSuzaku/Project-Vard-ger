@@ -26,3 +26,4 @@ objc2-core-media = "0.3"
 objc2-core-video = "0.3"
 objc2-screen-capture-kit = "0.3"
 objc2-application-services = "0.3"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSWindow", "NSPanel", "NSView", "NSResponder", "NSEvent", "NSColor", "NSGraphics", "NSGraphicsContext", "NSBezierPath", "NSScreen", "NSRunningApplication", "NSFont", "NSAttributedString", "NSStringDrawing", "objc2-core-foundation", "objc2-core-graphics"] }

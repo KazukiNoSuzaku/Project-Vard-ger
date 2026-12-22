@@ -32,6 +32,7 @@ fn config() -> DaemonConfig {
         motion_decay: Duration::from_millis(500),
         step_delay: Duration::from_millis(5),
         move_step_interval: Duration::from_millis(10),
+        ..DaemonConfig::default()
     }
 }
 
@@ -256,18 +257,6 @@ fn invalid_actions_inject_nothing() {
         Err(DaemonError::Invalid(_))
     ));
     assert_eq!(mock.calls().len(), 0);
-}
-
-#[test]
-fn confirm_required_fails_closed_even_with_a_hud() {
-    let (mock, d) = running();
-    assert!(vardoger_platform::HudOverlay::is_available(&mock));
-    assert_eq!(
-        d.execute(&click(1, 1), RiskLevel::ConfirmRequired),
-        Err(DaemonError::ConfirmUnavailable)
-    );
-    assert_eq!(mock.calls().len(), 0);
-    assert_eq!(d.state(), Running);
 }
 
 #[test]

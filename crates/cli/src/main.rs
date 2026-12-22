@@ -2,6 +2,7 @@
 
 mod bench;
 mod doctor;
+mod hudtest;
 mod output;
 mod selftest;
 
@@ -52,6 +53,11 @@ enum SelftestTarget {
     /// Circle the pointer with Shift held; you move the mouse; report pause latency
     /// and any keys left held.
     Takeover(selftest::TakeoverArgs),
+    /// Show the HUD, capture the screen, and verify no HUD pixels are in the capture.
+    Hud(hudtest::HudArgs),
+    /// Open a confirm card, aim forged clicks at Confirm (must be rejected), then let
+    /// you approve it with a real click.
+    Confirm(hudtest::ConfirmArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -103,7 +109,19 @@ fn run(cli: Cli) -> CliResult {
         Command::Selftest {
             target: SelftestTarget::Takeover(args),
         } => selftest::takeover(&args),
+        Command::Selftest {
+            target: SelftestTarget::Hud(args),
+        } => with_ui(move || hudtest::hud(&args)),
+        Command::Selftest {
+            target: SelftestTarget::Confirm(args),
+        } => with_ui(move || hudtest::confirm(&args)),
     }
+}
+
+/// Run `work` with the platform UI loop on the main thread (the HUD needs it).
+fn with_ui(work: impl FnOnce() -> CliResult + Send + 'static) -> CliResult {
+    // Errors cross threads as strings: `Box<dyn Error>` is not `Send`.
+    vardoger_platform::run_app(move || work().map_err(|e| e.to_string()))?.map_err(Into::into)
 }
 
 fn main() -> ExitCode {

@@ -2,4 +2,4 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-print-in-tests = true
-doc-valid-idents = ["ScreenCaptureKit", "CoreGraphics", "CoreVideo", "CoreMedia", "IOKit", "IOSurface", "DXGI", "PipeWire", "KWin", "MIT-SHM", "CGEvent", "CGEventTap", "CGWindowID", "HIServices", "CFRunLoop", ".."]
+doc-valid-idents = ["ScreenCaptureKit", "CoreGraphics", "CoreVideo", "CoreMedia", "IOKit", "IOSurface", "DXGI", "PipeWire", "KWin", "MIT-SHM", "CGEvent", "CGEventTap", "CGWindowID", "HIServices", "CFRunLoop", "AppKit", "NSWindowSharingNone", "NSPanel", "NSEvent", ".."]

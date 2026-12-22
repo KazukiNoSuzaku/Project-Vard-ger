@@ -134,6 +134,23 @@ fn origin(e: &CGEvent) -> InputOrigin {
     }
 }
 
+/// Strict classification for approvals: `Physical` only if the event carries every
+/// hardware marker (untagged, posted through the HID system state, and with no
+/// posting process). Software can mimic the first two, but `CGEventPost` stamps the
+/// caller's pid into `kCGEventSourceUnixProcessID`, which genuine hardware events
+/// leave at 0. A false negative here makes a confirm gate fail closed, never open.
+pub(crate) fn strict_origin(e: &CGEvent) -> InputOrigin {
+    let tagged = int_field(e, CGEventField::EventSourceUserData) == VARDOGER_EVENT_TAG;
+    let from_hid = int_field(e, CGEventField::EventSourceStateID)
+        == i64::from(CGEventSourceStateID::HIDSystemState.0);
+    let posted_by_process = int_field(e, CGEventField::EventSourceUnixProcessID) != 0;
+    if tagged || !from_hid || posted_by_process {
+        InputOrigin::Synthetic
+    } else {
+        InputOrigin::Physical
+    }
+}
+
 // Screen coordinates are far inside i32 range.
 #[allow(clippy::cast_possible_truncation)]
 fn location(e: &CGEvent) -> Point {

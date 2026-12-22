@@ -35,6 +35,10 @@ impl HudOverlay for NullHud {
         Err(PlatformError::HudUnavailable)
     }
 
+    fn button_rect(&self, _button: crate::HudButton) -> Option<vardoger_core::Rect> {
+        None
+    }
+
     fn subscribe(&self) -> Result<Receiver<HudEvent>> {
         Err(PlatformError::HudUnavailable)
     }
@@ -51,6 +55,7 @@ mod tests {
         let hud = NullHud;
         assert!(!hud.is_available());
         assert!(!hud.is_capture_excluded());
+        assert_eq!(hud.button_rect(crate::HudButton::Confirm), None);
         let prompt = ConfirmPrompt {
             id: ConfirmId(1),
             action: Action::Move {
@@ -59,6 +64,7 @@ mod tests {
                 duration_ms: 0,
             },
             summary: String::new(),
+            arm_delay: std::time::Duration::ZERO,
         };
         assert_eq!(
             hud.show_confirm(&prompt),

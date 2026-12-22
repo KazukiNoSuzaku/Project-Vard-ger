@@ -5,6 +5,7 @@
 
 mod capture;
 mod displays;
+mod hud;
 mod input;
 mod keycodes;
 mod monitor;
@@ -12,9 +13,13 @@ mod permissions;
 mod window;
 
 pub use capture::MacCapturer;
+pub use hud::MacHud;
+pub(crate) use hud::run_app;
 pub use input::MacInjector;
+pub(crate) use input::post_forged_click;
 pub use monitor::MacMonitor;
 pub use permissions::request_missing as request_permissions;
+pub(crate) use window::own_windows_on_screen;
 
 use std::time::Duration;
 
@@ -23,8 +28,7 @@ use vardoger_core::Timestamp;
 
 use crate::report::{OsInfo, PermissionStatus, SystemReport};
 use crate::{
-    DesktopBackend, HudOverlay, InputInjector, NullHud, PhysicalInputMonitor, Result,
-    ScreenCapturer, clock,
+    DesktopBackend, HudOverlay, InputInjector, PhysicalInputMonitor, Result, ScreenCapturer, clock,
 };
 
 const BACKEND: &str = "macos";
@@ -90,13 +94,13 @@ pub fn system_report() -> SystemReport {
 }
 
 /// The macOS [`DesktopBackend`]: ScreenCaptureKit capture, CoreGraphics input, an
-/// event-tap monitor, and (until Phase 3) a [`NullHud`] so confirm gates fail closed.
+/// event-tap monitor, and the AppKit HUD (live only inside [`crate::run_app`]).
 #[derive(Debug)]
 pub struct MacBackend {
     capturer: MacCapturer,
     injector: MacInjector,
     monitor: MacMonitor,
-    hud: NullHud,
+    hud: MacHud,
 }
 
 impl MacBackend {
@@ -107,7 +111,7 @@ impl MacBackend {
             capturer: MacCapturer::new(),
             injector: MacInjector::new()?,
             monitor: MacMonitor::new(),
-            hud: NullHud,
+            hud: MacHud,
         })
     }
 }

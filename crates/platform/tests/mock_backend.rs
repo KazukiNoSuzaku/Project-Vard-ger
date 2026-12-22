@@ -363,6 +363,7 @@ fn prompt(id: u64) -> ConfirmPrompt {
             modifiers: vec![],
         },
         summary: "Submit form".into(),
+        arm_delay: std::time::Duration::ZERO,
     }
 }
 

@@ -31,12 +31,12 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate,
-    SCStreamOutput, SCStreamOutputType, SCWindow,
+    SCContentFilter, SCDisplay, SCRunningApplication, SCShareableContent, SCStream,
+    SCStreamConfiguration, SCStreamDelegate, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use vardoger_core::{DisplayId, FrameSpec, RgbaFrame, Timestamp};
 
-use super::{BACKEND, PERMISSION_HINT, SendBox, displays, permissions};
+use super::{BACKEND, PERMISSION_HINT, SendBox, displays, hud, permissions};
 use crate::report::PermissionStatus;
 use crate::{DisplayInfo, PlatformError, Result, ScreenCapturer, clock};
 
@@ -266,6 +266,41 @@ fn shareable_content() -> Result<Retained<SCShareableContent>> {
     }
 }
 
+/// A filter for `display` that leaves out every window of this process, which is how
+/// the HUD stays out of the model's screenshots regardless of `NSWindowSharingNone`
+/// (which ScreenCaptureKit does not reliably honour on recent macOS).
+///
+/// # Errors
+/// While the HUD is live, fails if ScreenCaptureKit does not list this process:
+/// capturing would then include the HUD, so capture fails closed instead.
+fn own_windows_filter(
+    content: &SCShareableContent,
+    display: &SCDisplay,
+) -> Result<Retained<SCContentFilter>> {
+    let pid = i32::try_from(std::process::id()).unwrap_or(-1);
+    // SAFETY: plain getters on valid SCK objects.
+    let own: Vec<Retained<SCRunningApplication>> = unsafe { content.applications() }
+        .iter()
+        .filter(|app| unsafe { app.processID() } == pid)
+        .collect();
+    if own.is_empty() && hud::is_live() {
+        return Err(backend_err(
+            "cannot exclude the HUD from capture: ScreenCaptureKit does not list vardoger's windows yet",
+        ));
+    }
+    let apps = NSArray::from_retained_slice(&own);
+    let no_windows = NSArray::<SCWindow>::new();
+    // SAFETY: initializing a freshly allocated filter with valid arguments.
+    Ok(unsafe {
+        SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+            SCContentFilter::alloc(),
+            display,
+            &apps,
+            &no_windows,
+        )
+    })
+}
+
 /// Run an SCK method that reports completion through an `NSError*` block, and wait.
 fn wait_for_completion(start: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Result<()> {
     let (tx, rx) = mpsc::sync_channel(1);
@@ -284,6 +319,8 @@ fn wait_for_completion(start: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)
 
 struct DisplayStream {
     info: DisplayInfo,
+    /// The HUD generation this stream's filter was built for.
+    hud_generation: u64,
     shared: Arc<Shared>,
     stream: SendBox<Retained<SCStream>>,
     // Kept alive for as long as the stream may call into them.
@@ -300,16 +337,10 @@ impl DisplayStream {
             .find(|d| unsafe { d.displayID() } == info.id.0)
             .ok_or(PlatformError::UnknownDisplay(info.id))?;
 
-        // Phase 3 adds the HUD window to this exclusion list.
-        let no_windows = NSArray::<SCWindow>::new();
-        // SAFETY: initializing a freshly allocated filter with valid arguments.
-        let filter = unsafe {
-            SCContentFilter::initWithDisplay_excludingWindows(
-                SCContentFilter::alloc(),
-                &display,
-                &no_windows,
-            )
-        };
+        // Read the HUD generation *before* listing content, so windows created after
+        // this point trigger another rebuild rather than slipping past the filter.
+        let hud_generation = hud::generation();
+        let filter = own_windows_filter(&content, &display)?;
 
         let (pw, ph) = info.pixel_size();
         let config = {
@@ -359,6 +390,7 @@ impl DisplayStream {
 
         let this = Self {
             info,
+            hud_generation,
             shared,
             stream: SendBox(stream),
             _output: SendBox(output),
@@ -445,7 +477,9 @@ impl MacCapturer {
     fn stream_for(&self, id: DisplayId) -> Result<Arc<DisplayStream>> {
         let mut streams = lock(&self.streams);
         if let Some(s) = streams.get(&id) {
-            if !s.is_stopped() {
+            // A stream built before the HUD's windows existed cannot exclude them:
+            // restart it with a fresh filter (a new stream never delivers old frames).
+            if !s.is_stopped() && s.hud_generation == hud::generation() {
                 return Ok(Arc::clone(s));
             }
             streams.remove(&id);

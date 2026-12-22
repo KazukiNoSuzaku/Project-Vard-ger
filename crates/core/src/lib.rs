@@ -21,6 +21,6 @@ pub use action::{
 pub use config::{CaptureConfig, Config, ConfigError, HudConfig, SafetyConfig};
 pub use frame::{FrameError, FrameSpec, RgbaFrame};
 pub use geometry::{DisplayId, Point, Rect, WindowId};
-pub use risk::RiskLevel;
+pub use risk::{RiskLevel, classify as classify_risk, destructive_reason};
 pub use state::DaemonState;
 pub use time::Timestamp;

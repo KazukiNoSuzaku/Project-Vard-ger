@@ -55,6 +55,25 @@ fn owner_pid(id: WindowId) -> Result<i32> {
     Err(PlatformError::UnknownWindow(id))
 }
 
+/// How many on-screen windows this process owns (the HUD's, in practice). Self-tests
+/// use it to prove the HUD is really showing while a capture lacks it.
+pub(crate) fn own_windows_on_screen() -> Result<usize> {
+    let pid = i32::try_from(std::process::id()).unwrap_or(-1);
+    let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, 0)
+        .ok_or_else(|| backend_err("CGWindowListCopyWindowInfo returned nothing"))?;
+    // SAFETY: as in `owner_pid`.
+    let list: &NSArray<NSDictionary<NSString, AnyObject>> =
+        unsafe { &*CFRetained::as_ptr(&list).as_ptr().cast() };
+    Ok(list
+        .iter()
+        .filter(|info| {
+            info.objectForKey(ns_string!("kCGWindowOwnerPID"))
+                .and_then(|n| n.downcast::<NSNumber>().ok())
+                .is_some_and(|n| n.as_i32() == pid)
+        })
+        .count())
+}
+
 fn ax_check(err: AXError, what: &str) -> Result<()> {
     if err == AXError::Success {
         Ok(())

@@ -261,6 +261,18 @@ pub struct ConfirmPrompt {
     pub action: Action,
     /// Human-readable description of what will happen.
     pub summary: String,
+    /// Clicks on Confirm sooner than this after the card appears are ignored, so a
+    /// click already in flight when the card pops up cannot approve it. The HUD draws
+    /// the button disabled until then.
+    pub arm_delay: Duration,
+}
+
+/// The clickable parts of the HUD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HudButton {
+    Stop,
+    Confirm,
+    Cancel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,6 +320,10 @@ pub trait HudOverlay: Send + Sync {
     /// # Errors
     /// A backend error.
     fn dismiss_confirm(&self, id: ConfirmId) -> Result<()>;
+
+    /// Where `button` currently is on screen (global logical points), if shown. Used
+    /// by self-tests to aim at the HUD; the daemon never needs it.
+    fn button_rect(&self, button: HudButton) -> Option<Rect>;
 
     /// Subscribe to HUD clicks. Each call returns an independent receiver.
     ///
@@ -394,6 +410,74 @@ pub fn system_report() -> SystemReport {
     #[cfg(not(target_os = "macos"))]
     {
         SystemReport::unsupported()
+    }
+}
+
+/// Run `work` on a background thread while the calling (main) thread runs the
+/// platform UI loop the HUD needs, and return its result. On macOS this must be
+/// called from the process's main thread; without it the HUD is unavailable and
+/// every confirm gate fails closed. Elsewhere it simply runs `work`.
+///
+/// # Errors
+/// [`PlatformError::Backend`] if called off the main thread on macOS. A panic in
+/// `work` is propagated.
+pub fn run_app<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -> Result<R> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::run_app(work)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(work())
+    }
+}
+
+/// How many windows of this process are on screen right now (the HUD's). Lets a
+/// self-test show the HUD is visible to the human while absent from captures.
+///
+/// # Errors
+/// [`PlatformError::Unsupported`] where the OS offers no window list, or a backend
+/// error.
+pub fn own_windows_on_screen() -> Result<usize> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::own_windows_on_screen()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(PlatformError::Unsupported {
+            backend: NATIVE_BACKEND,
+            what: "window list".into(),
+        })
+    }
+}
+
+/// Simulates a hostile local process, for self-tests that prove the confirm gate
+/// rejects forged input. Nothing in vardoger's normal operation calls this; the
+/// daemon remains the only user of [`InputInjector`].
+pub mod adversary {
+    use vardoger_core::Point;
+
+    use crate::Result;
+
+    /// Post a left click at `at` the way another program could: untagged, through
+    /// the HID system state, i.e. as close to hardware as software can get.
+    ///
+    /// # Errors
+    /// [`crate::PlatformError::Unsupported`] off macOS, or a backend error.
+    pub fn post_forged_click(at: Point) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            crate::macos::post_forged_click(at)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = at;
+            Err(crate::PlatformError::Unsupported {
+                backend: crate::NATIVE_BACKEND,
+                what: "forged input".into(),
+            })
+        }
     }
 }
 

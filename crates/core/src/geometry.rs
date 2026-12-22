@@ -46,6 +46,15 @@ impl Rect {
         }
     }
 
+    /// The centre point (rounded toward the origin).
+    pub fn center(&self) -> Point {
+        let half = |n: u32| i32::try_from(n / 2).unwrap_or(i32::MAX);
+        Point::new(
+            self.origin.x.saturating_add(half(self.width)),
+            self.origin.y.saturating_add(half(self.height)),
+        )
+    }
+
     /// Whether `p` lies inside this rect (left/top inclusive, right/bottom exclusive).
     pub fn contains(&self, p: Point) -> bool {
         let (x0, y0) = (i64::from(self.origin.x), i64::from(self.origin.y));
@@ -81,6 +90,14 @@ impl fmt::Display for WindowId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rect_center_is_inside() {
+        let r = Rect::new(10, 20, 31, 10);
+        assert_eq!(r.center(), Point::new(25, 25));
+        assert!(r.contains(r.center()));
+        assert_eq!(Rect::new(i32::MAX, 0, 10, 0).center().x, i32::MAX);
+    }
 
     #[test]
     fn chebyshev_distance_uses_max_axis() {

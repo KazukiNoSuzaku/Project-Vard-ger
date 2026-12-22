@@ -28,10 +28,10 @@ use vardoger_core::{
 };
 
 use crate::{
-    Annotation, ConfirmId, ConfirmPrompt, DesktopBackend, DisplayInfo, HudEvent, HudEventKind,
-    HudOverlay, HudStatus, InputEvent, InputInjector, InputOrigin, OriginVerification,
-    PhysicalEvent, PhysicalEventKind, PhysicalInputMonitor, PlatformError, PressState, Result,
-    ScreenCapturer,
+    Annotation, ConfirmId, ConfirmPrompt, DesktopBackend, DisplayInfo, HudButton, HudEvent,
+    HudEventKind, HudOverlay, HudStatus, InputEvent, InputInjector, InputOrigin,
+    OriginVerification, PhysicalEvent, PhysicalEventKind, PhysicalInputMonitor, PlatformError,
+    PressState, Result, ScreenCapturer,
 };
 
 const BACKEND: &str = "mock";
@@ -55,10 +55,19 @@ pub enum Trigger {
 }
 
 #[derive(Debug, Clone)]
+enum ScheduledWhat {
+    Input(PhysicalEventKind),
+    /// A click on whichever HUD button of that kind is showing when it fires.
+    HudClick(HudButton),
+    /// An arbitrary HUD event, delivered without checks.
+    HudEvent(HudEvent),
+}
+
+#[derive(Debug, Clone)]
 struct Scheduled {
     trigger: Trigger,
     origin: InputOrigin,
-    kind: PhysicalEventKind,
+    what: ScheduledWhat,
 }
 
 /// Operations that can be made to fail with [`MockBackend::fail_next`].
@@ -148,8 +157,67 @@ impl State {
             });
         self.scheduled = rest;
         for s in due {
-            self.observe(s.origin, s.kind);
+            match s.what {
+                ScheduledWhat::Input(kind) => self.observe(s.origin, kind),
+                ScheduledWhat::HudClick(button) => {
+                    let id = self.hud_confirm.as_ref().map(|c| c.id);
+                    let kind = match (button, id) {
+                        (HudButton::Stop, _) => Some(HudEventKind::StopClicked),
+                        (HudButton::Confirm, Some(id)) => Some(HudEventKind::ConfirmClicked { id }),
+                        (HudButton::Cancel, Some(id)) => Some(HudEventKind::CancelClicked { id }),
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        self.click_hud(s.origin, kind);
+                    }
+                }
+                ScheduledWhat::HudEvent(event) => self.broadcast_hud(event),
+            }
         }
+    }
+
+    fn click_hud(&mut self, origin: InputOrigin, kind: HudEventKind) -> bool {
+        let s = self;
+        if !s.hud_available {
+            return false;
+        }
+        let card_matches = |id: ConfirmId| s.hud_confirm.as_ref().is_some_and(|c| c.id == id);
+        let deliverable = match kind {
+            HudEventKind::StopClicked => true,
+            HudEventKind::ConfirmClicked { id } | HudEventKind::CancelClicked { id } => {
+                card_matches(id)
+            }
+        };
+        if deliverable {
+            // A real click on the HUD also passes through the input monitor, with the
+            // same origin, just before the HUD reports it.
+            let button = match kind {
+                HudEventKind::StopClicked => HudButton::Stop,
+                HudEventKind::ConfirmClicked { .. } => HudButton::Confirm,
+                HudEventKind::CancelClicked { .. } => HudButton::Cancel,
+            };
+            let at = mock_button_rect(button).center();
+            s.pointer = at;
+            for kind in [
+                PhysicalEventKind::ButtonPressed {
+                    button: MouseButton::Left,
+                    at,
+                },
+                PhysicalEventKind::ButtonReleased {
+                    button: MouseButton::Left,
+                    at,
+                },
+            ] {
+                s.broadcast_input(origin, kind);
+            }
+            let event = HudEvent {
+                at: s.now,
+                origin: s.observed_origin(origin),
+                kind,
+            };
+            s.broadcast_hud(event);
+        }
+        deliverable
     }
 
     fn broadcast_hud(&mut self, event: HudEvent) {
@@ -313,7 +381,39 @@ impl MockBackend {
         s.scheduled.push(Scheduled {
             trigger,
             origin,
-            kind,
+            what: ScheduledWhat::Input(kind),
+        });
+        s.fire_due();
+    }
+
+    /// Click a HUD button later, as [`MockBackend::click_hud`] would: Confirm/Cancel
+    /// target whichever card is showing when the trigger fires (no-op if none).
+    pub fn schedule_hud_click(&self, trigger: Trigger, origin: InputOrigin, button: HudButton) {
+        let mut s = self.lock();
+        let trigger = match trigger {
+            Trigger::AfterInjects(n) => Trigger::AfterInjects(s.inject_count + n),
+            t @ Trigger::AtTime(_) => t,
+        };
+        s.scheduled.push(Scheduled {
+            trigger,
+            origin,
+            what: ScheduledWhat::HudClick(button),
+        });
+        s.fire_due();
+    }
+
+    /// Deliver an arbitrary HUD event later, with no checks (forged origins, stale
+    /// ids, impossible timestamps).
+    pub fn schedule_hud_event_unchecked(&self, trigger: Trigger, event: HudEvent) {
+        let mut s = self.lock();
+        let trigger = match trigger {
+            Trigger::AfterInjects(n) => Trigger::AfterInjects(s.inject_count + n),
+            t @ Trigger::AtTime(_) => t,
+        };
+        s.scheduled.push(Scheduled {
+            trigger,
+            origin: event.origin,
+            what: ScheduledWhat::HudEvent(event),
         });
         s.fire_due();
     }
@@ -437,32 +537,22 @@ impl MockBackend {
     /// HUD is available and, for confirm/cancel, only while that card is shown.
     /// Returns whether an event was emitted.
     pub fn click_hud(&self, origin: InputOrigin, kind: HudEventKind) -> bool {
-        let mut s = self.lock();
-        if !s.hud_available {
-            return false;
-        }
-        let card_matches = |id: ConfirmId| s.hud_confirm.as_ref().is_some_and(|c| c.id == id);
-        let deliverable = match kind {
-            HudEventKind::StopClicked => true,
-            HudEventKind::ConfirmClicked { id } | HudEventKind::CancelClicked { id } => {
-                card_matches(id)
-            }
-        };
-        if deliverable {
-            let event = HudEvent {
-                at: s.now,
-                origin: s.observed_origin(origin),
-                kind,
-            };
-            s.broadcast_hud(event);
-        }
-        deliverable
+        self.lock().click_hud(origin, kind)
     }
 
     /// Deliver an arbitrary HUD event with no checks, for adversarial tests (stale ids,
     /// forged origins).
     pub fn emit_hud_event_unchecked(&self, event: HudEvent) {
         self.lock().broadcast_hud(event);
+    }
+}
+
+/// Fixed on-screen positions of the mock HUD's buttons.
+fn mock_button_rect(button: HudButton) -> Rect {
+    match button {
+        HudButton::Stop => Rect::new(10, 10, 60, 20),
+        HudButton::Confirm => Rect::new(100, 100, 80, 30),
+        HudButton::Cancel => Rect::new(200, 100, 80, 30),
     }
 }
 
@@ -623,6 +713,12 @@ impl HudOverlay for MockBackend {
             s.hud_confirm = None;
         }
         Ok(())
+    }
+
+    fn button_rect(&self, button: HudButton) -> Option<Rect> {
+        let s = self.lock();
+        let shown = s.hud_available && (button == HudButton::Stop || s.hud_confirm.is_some());
+        shown.then(|| mock_button_rect(button))
     }
 
     fn subscribe(&self) -> Result<Receiver<HudEvent>> {
