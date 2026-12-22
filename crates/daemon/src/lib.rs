@@ -1,0 +1,560 @@
+//! The single-writer safety daemon.
+//!
+//! [`Daemon`] owns the [`DesktopBackend`] and is the **only** code that calls its
+//! `InputInjector`. Every action is broken into primitive steps; before each step the
+//! daemon drains physical-input events and re-checks its state, so a human can take
+//! over between any two primitives.
+//!
+//! ```text
+//!            start                 physical input               resume
+//!   Idle ───────────▶ Running ─────────────────────▶ PausedByHuman ──▶ Running
+//!     ▲                  │  ╲                                  │
+//!     │ start            │   ╲ ConfirmRequired (Phase 3)       │
+//!     │                  │    ▶ AwaitingConfirm                │
+//!     │                  ▼                                     ▼
+//!     └────────────── Stopped ◀──── double-Escape / stop() ────┘
+//! ```
+//!
+//! Safety rules enforced here:
+//! - **Takeover:** physical pointer motion beyond the deadband (accumulated from the
+//!   device's own deltas, so the daemon's warps never count), or any physical key,
+//!   click, or scroll, moves `Running` to `PausedByHuman`.
+//! - **Release before pause:** every held key and button is released *before* the
+//!   state changes, so a human never inherits a stuck modifier.
+//! - **Instant stop:** two physical Escape presses within the window stop the session
+//!   from any active state.
+//! - **Fail closed:** `ConfirmRequired` actions are refused until the HUD confirm gate
+//!   exists (Phase 3), and a daemon cannot be built at all without input monitoring.
+
+mod plan;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use thiserror::Error;
+use vardoger_core::{
+    Action, ActionError, DaemonState, Key, MouseButton, NamedKey, RiskLevel, SafetyConfig,
+    Timestamp,
+};
+use vardoger_platform::{
+    DesktopBackend, InputOrigin, PhysicalEvent, PhysicalEventKind, PlatformError,
+};
+
+use plan::Step;
+
+/// How many transitions [`Daemon::transitions`] keeps.
+const HISTORY_LIMIT: usize = 256;
+
+/// Tunables for the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonConfig {
+    /// Accumulated physical pointer motion (logical px, max-axis) that triggers takeover.
+    pub takeover_deadband_px: u32,
+    /// Two physical Escape presses within this window stop the session.
+    pub double_escape_window: Duration,
+    /// The motion accumulator resets after this long without physical motion, so
+    /// sensor jitter over minutes never adds up to a takeover.
+    pub motion_decay: Duration,
+    /// Pause between primitives of one action (lets apps register hover before a click).
+    pub step_delay: Duration,
+    /// Interval between intermediate points of a smooth move.
+    pub move_step_interval: Duration,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self::from(&SafetyConfig::default())
+    }
+}
+
+impl From<&SafetyConfig> for DaemonConfig {
+    fn from(c: &SafetyConfig) -> Self {
+        Self {
+            takeover_deadband_px: c.takeover_deadband_px,
+            double_escape_window: Duration::from_millis(c.double_escape_window_ms),
+            motion_decay: Duration::from_millis(500),
+            step_delay: Duration::from_millis(8),
+            move_step_interval: Duration::from_millis(8),
+        }
+    }
+}
+
+/// Why a transition happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reason {
+    SessionStarted,
+    /// Physical pointer motion exceeded the deadband.
+    PhysicalPointer {
+        distance: u32,
+    },
+    PhysicalKey {
+        key: Key,
+    },
+    PhysicalButton {
+        button: MouseButton,
+    },
+    PhysicalScroll,
+    DoubleEscape,
+    Resumed,
+    StopRequested,
+}
+
+/// One state change, as recorded in [`Daemon::transitions`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Transition {
+    /// Monotonic sequence number (never reused, survives history truncation).
+    pub seq: u64,
+    pub from: DaemonState,
+    pub to: DaemonState,
+    pub reason: Reason,
+    /// When the input that caused it happened (for physical triggers).
+    pub trigger_at: Option<Timestamp>,
+    /// When the transition completed (after keys were released).
+    pub at: Timestamp,
+    /// Keys the injector still reported held after the release, i.e. just before the
+    /// state changed. Empty unless releasing failed.
+    pub held_after_release: Vec<Key>,
+    /// Error from releasing held input, if it failed.
+    pub release_error: Option<PlatformError>,
+}
+
+impl Transition {
+    /// Time from the triggering input to the completed transition.
+    pub fn latency(&self) -> Option<Duration> {
+        self.trigger_at.map(|t| self.at.saturating_since(t))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Error)]
+pub enum DaemonError {
+    #[error("cannot {op} while {state}")]
+    InvalidState {
+        op: &'static str,
+        state: DaemonState,
+    },
+    /// The session left `Running` (takeover or stop) before the action finished.
+    /// Everything the action held down has been released.
+    #[error("interrupted: session is now {state}")]
+    Interrupted { state: DaemonState },
+    #[error("invalid action: {0}")]
+    Invalid(#[from] ActionError),
+    /// Confirm-gated actions fail closed: there is no way to approve them yet.
+    #[error(
+        "confirmation unavailable: the HUD confirm gate is not available, so this action is refused"
+    )]
+    ConfirmUnavailable,
+    #[error(transparent)]
+    Platform(#[from] PlatformError),
+}
+
+#[derive(Debug, Default)]
+struct Motion {
+    dx: i64,
+    dy: i64,
+    last_at: Option<Timestamp>,
+}
+
+impl Motion {
+    fn distance(&self) -> u32 {
+        u32::try_from(self.dx.unsigned_abs().max(self.dy.unsigned_abs())).unwrap_or(u32::MAX)
+    }
+}
+
+#[derive(Debug)]
+struct Inner {
+    state: DaemonState,
+    motion: Motion,
+    last_escape: Option<Timestamp>,
+    history: Vec<Transition>,
+    next_seq: u64,
+}
+
+/// See the [crate docs](crate).
+pub struct Daemon {
+    backend: Box<dyn DesktopBackend>,
+    config: DaemonConfig,
+    inner: Mutex<Inner>,
+    changed: Condvar,
+    /// Physical-input events; taken by [`Daemon::spawn_pump`] when a pump thread runs.
+    events: Mutex<Option<Receiver<PhysicalEvent>>>,
+    /// Serializes whole actions so primitives of two actions never interleave.
+    exec: Mutex<()>,
+    pump_running: AtomicBool,
+}
+
+impl std::fmt::Debug for Daemon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Daemon")
+            .field("backend", &self.backend.name())
+            .field("state", &self.state())
+            .finish_non_exhaustive()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn is_escape(key: Key) -> bool {
+    key == Key::Named(NamedKey::Escape)
+}
+
+impl Daemon {
+    /// Take ownership of `backend` and subscribe to physical input.
+    ///
+    /// # Errors
+    /// Fails if the input monitor cannot be subscribed: without takeover detection the
+    /// daemon refuses to exist at all.
+    pub fn new(
+        backend: Box<dyn DesktopBackend>,
+        config: DaemonConfig,
+    ) -> Result<Self, DaemonError> {
+        let events = backend.monitor().subscribe()?;
+        Ok(Self {
+            backend,
+            config,
+            inner: Mutex::new(Inner {
+                state: DaemonState::Idle,
+                motion: Motion::default(),
+                last_escape: None,
+                history: Vec::new(),
+                next_seq: 0,
+            }),
+            changed: Condvar::new(),
+            events: Mutex::new(Some(events)),
+            exec: Mutex::new(()),
+            pump_running: AtomicBool::new(false),
+        })
+    }
+
+    pub fn config(&self) -> DaemonConfig {
+        self.config
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        self.backend.name()
+    }
+
+    pub fn state(&self) -> DaemonState {
+        lock(&self.inner).state
+    }
+
+    /// Recent transitions, oldest first.
+    pub fn transitions(&self) -> Vec<Transition> {
+        lock(&self.inner).history.clone()
+    }
+
+    /// Keys the injector is currently holding.
+    pub fn held_keys(&self) -> Vec<Key> {
+        self.backend.injector().held_keys()
+    }
+
+    /// Modifiers the OS considers held, if the backend can tell.
+    pub fn os_modifier_state(&self) -> Option<Vec<vardoger_core::Modifier>> {
+        self.backend.injector().os_modifier_state()
+    }
+
+    /// Block until `pred(state)` holds or `timeout` elapses (real time). Returns the
+    /// final state.
+    pub fn wait_until(&self, timeout: Duration, pred: impl Fn(DaemonState) -> bool) -> DaemonState {
+        let guard = lock(&self.inner);
+        let (guard, _) = self
+            .changed
+            .wait_timeout_while(guard, timeout, |i| !pred(i.state))
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.state
+    }
+
+    // ---- transitions ----
+
+    fn record(
+        &self,
+        inner: &mut Inner,
+        to: DaemonState,
+        reason: Reason,
+        trigger_at: Option<Timestamp>,
+        release_error: Option<PlatformError>,
+    ) {
+        let t = Transition {
+            seq: inner.next_seq,
+            from: inner.state,
+            to,
+            reason,
+            trigger_at,
+            at: self.backend.now(),
+            held_after_release: self.backend.injector().held_keys(),
+            release_error,
+        };
+        inner.next_seq += 1;
+        inner.state = to;
+        if inner.history.len() == HISTORY_LIMIT {
+            inner.history.remove(0);
+        }
+        inner.history.push(t);
+        self.changed.notify_all();
+    }
+
+    /// Release everything, *then* change state. The caller holds the inner lock, so no
+    /// injection can slip in between.
+    fn release_then(
+        &self,
+        inner: &mut Inner,
+        to: DaemonState,
+        reason: Reason,
+        trigger_at: Option<Timestamp>,
+    ) {
+        let release_error = self.backend.injector().release_all().err();
+        self.record(inner, to, reason, trigger_at, release_error);
+    }
+
+    /// `Idle`/`Stopped` → `Running`.
+    ///
+    /// # Errors
+    /// [`DaemonError::InvalidState`] from any other state.
+    pub fn start(&self) -> Result<DaemonState, DaemonError> {
+        // Input from before the session (including the keystroke that launched it) is
+        // not a takeover; let it be handled, then discard leftover motion.
+        self.process_pending();
+        let mut inner = lock(&self.inner);
+        match inner.state {
+            DaemonState::Idle | DaemonState::Stopped => {
+                inner.motion = Motion::default();
+                inner.last_escape = None;
+                self.record(
+                    &mut inner,
+                    DaemonState::Running,
+                    Reason::SessionStarted,
+                    None,
+                    None,
+                );
+                Ok(inner.state)
+            }
+            state => Err(DaemonError::InvalidState { op: "start", state }),
+        }
+    }
+
+    /// `PausedByHuman` → `Running`. Only an explicit call resumes; time never does.
+    ///
+    /// # Errors
+    /// [`DaemonError::InvalidState`] from any other state.
+    pub fn resume(&self) -> Result<DaemonState, DaemonError> {
+        self.process_pending();
+        let mut inner = lock(&self.inner);
+        match inner.state {
+            DaemonState::PausedByHuman => {
+                inner.motion = Motion::default();
+                self.record(
+                    &mut inner,
+                    DaemonState::Running,
+                    Reason::Resumed,
+                    None,
+                    None,
+                );
+                Ok(inner.state)
+            }
+            state => Err(DaemonError::InvalidState {
+                op: "resume",
+                state,
+            }),
+        }
+    }
+
+    /// End the session from any active state, releasing all held input. A no-op when
+    /// there is no session.
+    pub fn stop(&self) -> DaemonState {
+        let mut inner = lock(&self.inner);
+        match inner.state {
+            DaemonState::Idle | DaemonState::Stopped => inner.state,
+            _ => {
+                self.release_then(
+                    &mut inner,
+                    DaemonState::Stopped,
+                    Reason::StopRequested,
+                    None,
+                );
+                inner.state
+            }
+        }
+    }
+
+    // ---- physical input ----
+
+    /// Handle all queued physical-input events. Called automatically before every
+    /// action step; a no-op while a pump thread owns the event stream.
+    pub fn process_pending(&self) {
+        let events: Vec<PhysicalEvent> = match lock(&self.events).as_ref() {
+            Some(rx) => rx.try_iter().collect(),
+            None => return,
+        };
+        for e in &events {
+            self.handle_event(e);
+        }
+    }
+
+    fn handle_event(&self, e: &PhysicalEvent) {
+        // Our own injections (and other software's) are never a human taking over.
+        // `Unknown` origin counts as physical: pausing wrongly is safe, missing a human
+        // is not.
+        if e.origin == InputOrigin::Synthetic {
+            return;
+        }
+        let mut inner = lock(&self.inner);
+        let active = !matches!(inner.state, DaemonState::Idle | DaemonState::Stopped);
+        if !active {
+            return;
+        }
+
+        if let PhysicalEventKind::KeyPressed { key } = e.kind
+            && is_escape(key)
+        {
+            let within = inner.last_escape.is_some_and(|prev| {
+                e.at.saturating_since(prev) <= self.config.double_escape_window
+            });
+            if within {
+                inner.last_escape = None;
+                self.release_then(
+                    &mut inner,
+                    DaemonState::Stopped,
+                    Reason::DoubleEscape,
+                    Some(e.at),
+                );
+                return;
+            }
+            inner.last_escape = Some(e.at);
+        }
+
+        if inner.state != DaemonState::Running {
+            return;
+        }
+        let reason = match e.kind {
+            PhysicalEventKind::PointerMoved { dx, dy, .. } => {
+                let decay = self.config.motion_decay;
+                if inner
+                    .motion
+                    .last_at
+                    .is_some_and(|t| e.at.saturating_since(t) > decay)
+                {
+                    inner.motion = Motion::default();
+                }
+                inner.motion.dx += i64::from(dx);
+                inner.motion.dy += i64::from(dy);
+                inner.motion.last_at = Some(e.at);
+                let distance = inner.motion.distance();
+                if distance <= self.config.takeover_deadband_px {
+                    return;
+                }
+                Reason::PhysicalPointer { distance }
+            }
+            PhysicalEventKind::KeyPressed { key } => Reason::PhysicalKey { key },
+            PhysicalEventKind::ButtonPressed { button, .. } => Reason::PhysicalButton { button },
+            PhysicalEventKind::Scrolled { .. } => Reason::PhysicalScroll,
+            PhysicalEventKind::KeyReleased { .. } | PhysicalEventKind::ButtonReleased { .. } => {
+                return;
+            }
+        };
+        self.release_then(&mut inner, DaemonState::PausedByHuman, reason, Some(e.at));
+    }
+
+    /// Process physical input on a background thread as it arrives, for minimum
+    /// takeover latency. The thread holds only a weak reference and exits when the
+    /// daemon is dropped.
+    ///
+    /// Returns `None` if a pump is already running.
+    pub fn spawn_pump(self: &Arc<Self>) -> Option<JoinHandle<()>> {
+        if self.pump_running.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let rx = lock(&self.events).take()?;
+        let weak: Weak<Self> = Arc::downgrade(self);
+        std::thread::Builder::new()
+            .name("vardoger-daemon-pump".into())
+            .spawn(move || {
+                loop {
+                    match rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(e) => match weak.upgrade() {
+                            Some(d) => d.handle_event(&e),
+                            None => return,
+                        },
+                        Err(RecvTimeoutError::Timeout) => {
+                            if weak.strong_count() == 0 {
+                                return;
+                            }
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            })
+            .ok()
+    }
+
+    // ---- actions ----
+
+    /// Execute one action through the safety checks.
+    ///
+    /// # Errors
+    /// - [`DaemonError::Invalid`] for a malformed action (nothing is injected).
+    /// - [`DaemonError::ConfirmUnavailable`] for `ConfirmRequired` actions (fail closed).
+    /// - [`DaemonError::InvalidState`] if the session is not `Running`.
+    /// - [`DaemonError::Interrupted`] if a human took over or the session stopped
+    ///   mid-action; all held input has been released.
+    /// - [`DaemonError::Platform`] if the backend failed; held input is released and
+    ///   the session stays `Running`.
+    pub fn execute(&self, action: &Action, risk: RiskLevel) -> Result<(), DaemonError> {
+        action.validate()?;
+        if risk.requires_confirm() {
+            return Err(DaemonError::ConfirmUnavailable);
+        }
+        let _exec = lock(&self.exec);
+        self.process_pending();
+        let state = self.state();
+        if state != DaemonState::Running {
+            return Err(DaemonError::InvalidState { op: "act", state });
+        }
+
+        let start = self.backend.injector().pointer_position()?;
+        let steps = plan::plan(action, start, &self.config);
+        for step in &steps {
+            if let Err(e) = self.run_step(step) {
+                // A partial action may hold keys; if the session is still running (a
+                // backend error rather than a takeover), release them now.
+                let inner = lock(&self.inner);
+                if inner.state == DaemonState::Running {
+                    let _ = self.backend.injector().release_all();
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn run_step(&self, step: &Step) -> Result<(), DaemonError> {
+        if let Step::Sleep(d) = step {
+            self.backend.sleep(*d);
+            return Ok(());
+        }
+        self.process_pending();
+        let inner = lock(&self.inner);
+        if inner.state != DaemonState::Running {
+            return Err(DaemonError::Interrupted { state: inner.state });
+        }
+        // Injection happens under the state lock, so a takeover either fully precedes
+        // this primitive or fully follows it.
+        let injector = self.backend.injector();
+        match step {
+            Step::Inject(event) => injector.inject(event)?,
+            Step::Focus(window) => injector.focus_window(*window)?,
+            Step::Sleep(_) => {}
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        // Never leave input held when the daemon goes away, including on unwind.
+        let _ = self.backend.injector().release_all();
+    }
+}

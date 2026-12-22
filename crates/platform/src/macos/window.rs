@@ -1,0 +1,117 @@
+//! Raise and focus a window by its `CGWindowID`. Never matches by title.
+//!
+//! 1. `CGWindowListCopyWindowInfo` maps the window id to its owning process.
+//! 2. The app is brought frontmost via its AX element.
+//! 3. Its AX windows are matched *by id* (`_AXUIElementGetWindow`) and the match is
+//!    raised and made main.
+
+use std::ptr::NonNull;
+
+use objc2::runtime::AnyObject;
+use objc2_application_services::{AXError, AXUIElement};
+use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType, kCFBooleanTrue};
+use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, ns_string};
+use vardoger_core::WindowId;
+
+use super::BACKEND;
+use crate::{PlatformError, Result};
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    /// Private but long-stable HIServices call mapping an AX window to its
+    /// `CGWindowID`; the only reliable id-based match (used by most window managers).
+    fn _AXUIElementGetWindow(element: &AXUIElement, out: *mut u32) -> AXError;
+}
+
+fn backend_err(message: impl Into<String>) -> PlatformError {
+    PlatformError::Backend {
+        backend: BACKEND,
+        message: message.into(),
+    }
+}
+
+fn owner_pid(id: WindowId) -> Result<i32> {
+    let window = u32::try_from(id.0).map_err(|_| PlatformError::UnknownWindow(id))?;
+    let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, window)
+        .ok_or(PlatformError::UnknownWindow(id))?;
+    // SAFETY: CFArray of CFDictionary is toll-free bridged to NSArray<NSDictionary>,
+    // and `list` outlives this borrow.
+    let list: &NSArray<NSDictionary<NSString, AnyObject>> =
+        unsafe { &*CFRetained::as_ptr(&list).as_ptr().cast() };
+    for info in list {
+        let number = info
+            .objectForKey(ns_string!("kCGWindowNumber"))
+            .and_then(|n| n.downcast::<NSNumber>().ok());
+        if number.map(|n| n.as_u32()) != Some(window) {
+            continue;
+        }
+        let pid = info
+            .objectForKey(ns_string!("kCGWindowOwnerPID"))
+            .and_then(|n| n.downcast::<NSNumber>().ok())
+            .ok_or_else(|| backend_err("window has no owner pid"))?;
+        return Ok(pid.as_i32());
+    }
+    Err(PlatformError::UnknownWindow(id))
+}
+
+fn ax_check(err: AXError, what: &str) -> Result<()> {
+    if err == AXError::Success {
+        Ok(())
+    } else {
+        Err(backend_err(format!("{what} failed: AXError {}", err.0)))
+    }
+}
+
+fn copy_attribute(element: &AXUIElement, name: &str) -> Result<CFRetained<CFType>> {
+    let attr = CFString::from_str(name);
+    let mut out: *const CFType = std::ptr::null();
+    // SAFETY: `out` is a valid out-pointer; on success it receives a +1 reference.
+    let err = unsafe { element.copy_attribute_value(&attr, NonNull::from(&mut out)) };
+    ax_check(err, name)?;
+    let out = NonNull::new(out.cast_mut()).ok_or_else(|| backend_err(format!("{name} is null")))?;
+    // SAFETY: AXUIElementCopyAttributeValue follows the Copy rule (+1 retained).
+    Ok(unsafe { CFRetained::from_raw(out) })
+}
+
+fn set_true(element: &AXUIElement, name: &str) -> Result<()> {
+    // SAFETY: reading an immutable CoreFoundation constant.
+    let yes: &CFBoolean =
+        unsafe { kCFBooleanTrue }.ok_or_else(|| backend_err("kCFBooleanTrue missing"))?;
+    // SAFETY: setting a boolean attribute on a valid element.
+    let err = unsafe { element.set_attribute_value(&CFString::from_str(name), yes) };
+    ax_check(err, name)
+}
+
+pub fn focus(id: WindowId) -> Result<()> {
+    let pid = owner_pid(id)?;
+    // SAFETY: creating an AX element for a live pid is always valid.
+    let app = unsafe { AXUIElement::new_application(pid) };
+    // Bringing the app forward can fail for some apps (e.g. agents without a Dock
+    // icon); the raise below still works, so this is best-effort.
+    let _ = set_true(&app, "AXFrontmost");
+
+    let windows = copy_attribute(&app, "AXWindows")?;
+    let windows: &CFArray = windows
+        .downcast_ref()
+        .ok_or_else(|| backend_err("AXWindows is not an array"))?;
+    for i in 0..windows.count() {
+        // SAFETY: `i` is in bounds and AXWindows holds AXUIElements, borrowed from the
+        // array which outlives this loop body.
+        let element: &AXUIElement = unsafe { &*windows.value_at_index(i).cast::<AXUIElement>() };
+        let mut wid = 0u32;
+        // SAFETY: valid element and out-pointer.
+        if unsafe { _AXUIElementGetWindow(element, &raw mut wid) } != AXError::Success
+            || u64::from(wid) != id.0
+        {
+            continue;
+        }
+        let _ = set_true(element, "AXMain");
+        // SAFETY: performing a standard action on a valid element.
+        let err = unsafe { element.perform_action(&CFString::from_str("AXRaise")) };
+        return ax_check(err, "AXRaise");
+    }
+    // The window exists (it has an owner) but AX cannot see it: minimized, on another
+    // Space, or not a standard window. Report it rather than guessing another window.
+    Err(PlatformError::UnknownWindow(id))
+}

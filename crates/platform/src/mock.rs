@@ -10,8 +10,13 @@
 //!   [`PlatformError::HudUnavailable`].
 //!
 //! Time never advances on its own: tests set it with [`MockBackend::set_time`] or
-//! [`MockBackend::advance`]. All channels are synchronous, so events are visible to
-//! `try_recv` as soon as the emitting call returns.
+//! [`MockBackend::advance`], and [`DesktopBackend::sleep`] advances it instantly. All
+//! channels are synchronous, so events are visible to `try_recv` as soon as the
+//! emitting call returns.
+//!
+//! To simulate a human acting *during* an automated action, schedule input with
+//! [`MockBackend::schedule_input`]: it fires after N injected events or once the
+//! clock reaches a time.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -19,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use vardoger_core::{
-    DisplayId, FrameSpec, Key, MouseButton, Point, Rect, RgbaFrame, Timestamp, WindowId,
+    DisplayId, FrameSpec, Key, Modifier, MouseButton, Point, Rect, RgbaFrame, Timestamp, WindowId,
 };
 
 use crate::{
@@ -38,6 +43,22 @@ pub enum InjectorCall {
     Focus(WindowId),
     /// Marks a `release_all` call; the individual releases follow as `Inject` entries.
     ReleaseAll,
+}
+
+/// When a [scheduled input](MockBackend::schedule_input) fires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    /// Right after the Nth successful `inject` call from now (1 = the next one).
+    AfterInjects(u64),
+    /// As soon as the mock clock reaches this time.
+    AtTime(Timestamp),
+}
+
+#[derive(Debug, Clone)]
+struct Scheduled {
+    trigger: Trigger,
+    origin: InputOrigin,
+    kind: PhysicalEventKind,
 }
 
 /// Operations that can be made to fail with [`MockBackend::fail_next`].
@@ -80,6 +101,8 @@ struct State {
     hud_subscribers: Vec<Sender<HudEvent>>,
 
     failures: Vec<(MockOp, PlatformError)>,
+    inject_count: u64,
+    scheduled: Vec<Scheduled>,
 }
 
 impl State {
@@ -107,6 +130,28 @@ impl State {
             .retain(|tx| tx.send(event.clone()).is_ok());
     }
 
+    fn observe(&mut self, origin: InputOrigin, kind: PhysicalEventKind) {
+        if let PhysicalEventKind::PointerMoved { to, .. } = kind {
+            self.pointer = to;
+        }
+        self.broadcast_input(origin, kind);
+    }
+
+    /// Fire every scheduled input whose trigger has been reached.
+    fn fire_due(&mut self) {
+        let (now, injects) = (self.now, self.inject_count);
+        let (due, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.scheduled)
+            .into_iter()
+            .partition(|s| match s.trigger {
+                Trigger::AfterInjects(n) => injects >= n,
+                Trigger::AtTime(t) => now >= t,
+            });
+        self.scheduled = rest;
+        for s in due {
+            self.observe(s.origin, s.kind);
+        }
+    }
+
     fn broadcast_hud(&mut self, event: HudEvent) {
         self.hud_subscribers.retain(|tx| tx.send(event).is_ok());
     }
@@ -123,8 +168,9 @@ impl State {
         self.calls.push(InjectorCall::Inject(event.clone()));
         let echo: Vec<PhysicalEventKind> = match event {
             InputEvent::PointerMove { to } => {
+                let (dx, dy) = (to.x - self.pointer.x, to.y - self.pointer.y);
                 self.pointer = *to;
-                vec![PhysicalEventKind::PointerMoved { to: *to }]
+                vec![PhysicalEventKind::PointerMoved { to: *to, dx, dy }]
             }
             InputEvent::Button { button, state } => {
                 let at = self.pointer;
@@ -222,6 +268,8 @@ impl MockBackend {
             hud_confirm: None,
             hud_subscribers: Vec::new(),
             failures: Vec::new(),
+            inject_count: 0,
+            scheduled: Vec::new(),
         };
         Self {
             state: Arc::new(Mutex::new(state)),
@@ -239,13 +287,40 @@ impl MockBackend {
         self.lock().now
     }
 
+    /// Set the clock (firing any scheduled input that becomes due).
     pub fn set_time(&self, t: Timestamp) {
-        self.lock().now = t;
+        let mut s = self.lock();
+        s.now = t;
+        s.fire_due();
     }
 
+    /// Advance the clock (firing any scheduled input that becomes due).
     pub fn advance(&self, d: Duration) {
         let mut s = self.lock();
         s.now = s.now.saturating_add(d);
+        s.fire_due();
+    }
+
+    // ---- scheduled input ----
+
+    /// Deliver an observed input event later. `AfterInjects(n)` counts from now.
+    pub fn schedule_input(&self, trigger: Trigger, origin: InputOrigin, kind: PhysicalEventKind) {
+        let mut s = self.lock();
+        let trigger = match trigger {
+            Trigger::AfterInjects(n) => Trigger::AfterInjects(s.inject_count + n),
+            t @ Trigger::AtTime(_) => t,
+        };
+        s.scheduled.push(Scheduled {
+            trigger,
+            origin,
+            kind,
+        });
+        s.fire_due();
+    }
+
+    /// Successful `inject` calls so far.
+    pub fn inject_count(&self) -> u64 {
+        self.lock().inject_count
     }
 
     // ---- failure injection ----
@@ -325,7 +400,7 @@ impl MockBackend {
     /// is unavailable.
     pub fn emit_input(&self, origin: InputOrigin, kind: PhysicalEventKind) {
         let mut s = self.lock();
-        if let PhysicalEventKind::PointerMoved { to } = kind {
+        if let PhysicalEventKind::PointerMoved { to, .. } = kind {
             s.pointer = to;
         }
         s.broadcast_input(origin, kind);
@@ -436,6 +511,8 @@ impl InputInjector for MockBackend {
         let mut s = self.lock();
         s.take_failure(MockOp::Inject)?;
         s.apply(event);
+        s.inject_count += 1;
+        s.fire_due();
         Ok(())
     }
 
@@ -471,6 +548,27 @@ impl InputInjector for MockBackend {
             });
         }
         Ok(())
+    }
+
+    fn pointer_position(&self) -> Result<Point> {
+        Ok(self.lock().pointer)
+    }
+
+    fn held_keys(&self) -> Vec<Key> {
+        self.lock().held_keys.clone()
+    }
+
+    fn os_modifier_state(&self) -> Option<Vec<Modifier>> {
+        let s = self.lock();
+        Some(
+            s.held_keys
+                .iter()
+                .filter_map(|k| match k {
+                    Key::Modifier(m) => Some(*m),
+                    _ => None,
+                })
+                .collect(),
+        )
     }
 }
 
@@ -539,6 +637,14 @@ impl HudOverlay for MockBackend {
 impl DesktopBackend for MockBackend {
     fn name(&self) -> &'static str {
         BACKEND
+    }
+
+    fn now(&self) -> Timestamp {
+        self.lock().now
+    }
+
+    fn sleep(&self, d: Duration) {
+        self.advance(d);
     }
 
     fn capturer(&self) -> &dyn ScreenCapturer {

@@ -7,21 +7,33 @@
 //! - [`PhysicalInputMonitor`]: observe real input, tagged with its [`InputOrigin`].
 //! - [`HudOverlay`]: the click-through, capture-excluded overlay and confirm card.
 //!
-//! This crate contains only the contracts and [`MockBackend`]. OS backends are added
-//! behind Cargo features in later phases.
+//! It also provides [`MockBackend`] for tests and, per OS, native implementations
+//! reached only through [`native_capturer`] and [`system_report`], so callers never
+//! touch OS APIs directly.
 
+pub mod clock;
 mod error;
 pub mod mock;
+mod null_hud;
+pub mod report;
+
+#[cfg(target_os = "macos")]
+mod macos;
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
+use std::time::Duration;
+
 use vardoger_core::{
-    Action, DaemonState, DisplayId, Key, MouseButton, Point, Rect, RgbaFrame, Timestamp, WindowId,
+    Action, DaemonState, DisplayId, Key, Modifier, MouseButton, Point, Rect, RgbaFrame, Timestamp,
+    WindowId,
 };
 
 pub use error::PlatformError;
 pub use mock::MockBackend;
+pub use null_hud::NullHud;
+pub use report::{OsInfo, PermissionStatus, Permissions, SystemReport};
 
 pub type Result<T, E = PlatformError> = std::result::Result<T, E>;
 
@@ -30,7 +42,7 @@ pub type Result<T, E = PlatformError> = std::result::Result<T, E>;
 // ---------------------------------------------------------------------------
 
 /// A connected display.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct DisplayInfo {
     pub id: DisplayId,
     pub name: String,
@@ -127,6 +139,19 @@ pub trait InputInjector: Send + Sync {
     /// # Errors
     /// The first backend error encountered, after all releases were attempted.
     fn release_all(&self) -> Result<()>;
+
+    /// Current pointer position in logical desktop coordinates.
+    ///
+    /// # Errors
+    /// A backend error.
+    fn pointer_position(&self) -> Result<Point>;
+
+    /// Keys this injector is holding down, in press order.
+    fn held_keys(&self) -> Vec<Key>;
+
+    /// Modifiers the *OS* currently considers held (from any source), if the backend
+    /// can tell. Used to verify that nothing is left stuck after a takeover.
+    fn os_modifier_state(&self) -> Option<Vec<Modifier>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -155,12 +180,31 @@ pub enum OriginVerification {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PhysicalEventKind {
-    PointerMoved { to: Point },
-    ButtonPressed { button: MouseButton, at: Point },
-    ButtonReleased { button: MouseButton, at: Point },
-    Scrolled { dx: i32, dy: i32 },
-    KeyPressed { key: Key },
-    KeyReleased { key: Key },
+    /// Pointer moved to `to`. `dx`/`dy` is the device's own relative motion, which
+    /// excludes warps by injected events; the takeover deadband accumulates these.
+    PointerMoved {
+        to: Point,
+        dx: i32,
+        dy: i32,
+    },
+    ButtonPressed {
+        button: MouseButton,
+        at: Point,
+    },
+    ButtonReleased {
+        button: MouseButton,
+        at: Point,
+    },
+    Scrolled {
+        dx: i32,
+        dy: i32,
+    },
+    KeyPressed {
+        key: Key,
+    },
+    KeyReleased {
+        key: Key,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,8 +325,81 @@ pub trait HudOverlay: Send + Sync {
 pub trait DesktopBackend: Send + Sync {
     /// Short identifier, e.g. `"mock"`, `"macos"`, `"x11"`.
     fn name(&self) -> &'static str;
+    /// Current time on this backend's clock (the mock's is scripted).
+    fn now(&self) -> Timestamp;
+    /// Wait for `d` on this backend's clock (the mock advances time instantly).
+    fn sleep(&self, d: Duration);
     fn capturer(&self) -> &dyn ScreenCapturer;
     fn injector(&self) -> &dyn InputInjector;
     fn monitor(&self) -> &dyn PhysicalInputMonitor;
     fn hud(&self) -> &dyn HudOverlay;
+}
+
+// ---------------------------------------------------------------------------
+// Native backend entry points
+// ---------------------------------------------------------------------------
+
+/// Name of the native backend compiled for this target, or `"none"`.
+pub const NATIVE_BACKEND: &str = if cfg!(target_os = "macos") {
+    "macos"
+} else {
+    "none"
+};
+
+/// The native screen capturer for this OS.
+///
+/// # Errors
+/// [`PlatformError::Unsupported`] on targets without a native backend yet.
+pub fn native_capturer() -> Result<Box<dyn ScreenCapturer>> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(macos::MacCapturer::new()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(PlatformError::Unsupported {
+            backend: NATIVE_BACKEND,
+            what: "screen capture".into(),
+        })
+    }
+}
+
+/// The full native backend for this OS. Until the native HUD lands (Phase 3) it uses
+/// [`NullHud`], so every confirm-gated action fails closed.
+///
+/// # Errors
+/// [`PlatformError::Unsupported`] on targets without a native backend yet, or a
+/// permission/backend error starting input monitoring.
+pub fn native_backend() -> Result<Box<dyn DesktopBackend>> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(macos::MacBackend::new()?))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(PlatformError::Unsupported {
+            backend: NATIVE_BACKEND,
+            what: "desktop control".into(),
+        })
+    }
+}
+
+/// OS, display, and permission facts for `vardoger doctor`. Never prompts for
+/// permissions and never fails: problems are reported in the result.
+pub fn system_report() -> SystemReport {
+    #[cfg(target_os = "macos")]
+    {
+        macos::system_report()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        SystemReport::unsupported()
+    }
+}
+
+/// Trigger the OS prompts for any missing permissions (no-op where the OS has none).
+/// Grants usually take effect only after the hosting app (terminal/IDE) restarts.
+pub fn request_permissions() {
+    #[cfg(target_os = "macos")]
+    macos::request_permissions();
 }

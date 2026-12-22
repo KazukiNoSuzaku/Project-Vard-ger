@@ -15,22 +15,42 @@ use crate::geometry::{Point, WindowId};
 /// Maximum characters accepted by a single [`Action::Type`].
 pub const MAX_TYPE_CHARS: usize = 4_096;
 
+/// Maximum `duration_ms` of a smooth [`Action::Move`].
+pub const MAX_MOVE_DURATION_MS: u32 = 10_000;
+
+// serde's `skip_serializing_if` requires a `fn(&T) -> bool` signature.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
 /// Something the agent asks the daemon to do to the desktop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    /// Click at a point, optionally while holding modifiers (e.g. shift-click).
     Click {
         at: Point,
         #[serde(default)]
         button: MouseButton,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<Modifier>,
     },
     DoubleClick {
         at: Point,
         #[serde(default)]
         button: MouseButton,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<Modifier>,
     },
+    /// Move the pointer. With `duration_ms > 0` the pointer travels a straight path
+    /// over that time instead of jumping (some UIs need intermediate hover events).
     Move {
         to: Point,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<Modifier>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        duration_ms: u32,
     },
     Type {
         text: String,
@@ -46,6 +66,8 @@ pub enum Action {
         dx: i32,
         #[serde(default)]
         dy: i32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modifiers: Vec<Modifier>,
     },
     FocusWindow {
         window: WindowId,
@@ -66,12 +88,29 @@ impl Action {
         }
     }
 
+    /// Modifiers held for the duration of this action (empty for most).
+    pub fn modifiers(&self) -> &[Modifier] {
+        match self {
+            Self::Click { modifiers, .. }
+            | Self::DoubleClick { modifiers, .. }
+            | Self::Move { modifiers, .. }
+            | Self::Scroll { modifiers, .. } => modifiers,
+            Self::Type { .. } | Self::KeyCombo { .. } | Self::FocusWindow { .. } => &[],
+        }
+    }
+
     /// Check structural validity. The daemon must call this before executing.
     ///
     /// # Errors
     /// Returns [`ActionError`] for empty or oversized text, control characters in
-    /// typed text, or a zero scroll.
+    /// typed text, a zero scroll, repeated modifiers, or an overlong move.
     pub fn validate(&self) -> Result<(), ActionError> {
+        let mods = self.modifiers();
+        for (i, m) in mods.iter().enumerate() {
+            if mods[..i].contains(m) {
+                return Err(ActionError::DuplicateModifier(*m));
+            }
+        }
         match self {
             Self::Type { text } => {
                 if text.is_empty() {
@@ -95,6 +134,12 @@ impl Action {
                 Ok(())
             }
             Self::Scroll { dx: 0, dy: 0, .. } => Err(ActionError::ZeroScroll),
+            Self::Move { duration_ms, .. } if *duration_ms > MAX_MOVE_DURATION_MS => {
+                Err(ActionError::MoveTooLong {
+                    ms: *duration_ms,
+                    max: MAX_MOVE_DURATION_MS,
+                })
+            }
             _ => Ok(()),
         }
     }
@@ -111,6 +156,10 @@ pub enum ActionError {
     ControlCharacter(char),
     #[error("scroll action has dx == dy == 0")]
     ZeroScroll,
+    #[error("modifier {0} is repeated")]
+    DuplicateModifier(Modifier),
+    #[error("move duration {ms} ms exceeds {max} ms")]
+    MoveTooLong { ms: u32, max: u32 },
 }
 
 #[derive(
@@ -125,7 +174,9 @@ pub enum MouseButton {
 }
 
 /// Modifier keys. `Meta` is Cmd on macOS and the Windows/Super key elsewhere.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// Serializes as its lowercase name; accepts the same aliases as key combos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum Modifier {
     Shift,
     Ctrl,
@@ -153,6 +204,26 @@ impl Modifier {
             "meta" | "cmd" | "command" | "super" | "win" => Self::Meta,
             _ => return None,
         })
+    }
+}
+
+impl fmt::Display for Modifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl TryFrom<String> for Modifier {
+    type Error = KeyParseError;
+
+    fn try_from(s: String) -> Result<Self, Self::Error> {
+        Self::parse(&s.trim().to_lowercase()).ok_or(KeyParseError::UnknownKey(s))
+    }
+}
+
+impl From<Modifier> for String {
+    fn from(m: Modifier) -> Self {
+        m.name().to_owned()
     }
 }
 
@@ -235,6 +306,9 @@ pub enum Key {
     Named(NamedKey),
     /// A printable character key, stored lowercase for letters.
     Char(char),
+    /// A key observed by a monitor that has no portable name (OS-specific code).
+    /// Never parsed from text, so it cannot appear in agent-supplied combos.
+    Unmapped(u16),
 }
 
 impl Key {
@@ -254,6 +328,7 @@ impl fmt::Display for Key {
             Self::Named(n) => n.fmt(f),
             Self::Char('+') => f.write_str("plus"),
             Self::Char(c) => write!(f, "{c}"),
+            Self::Unmapped(code) => write!(f, "unmapped:{code}"),
         }
     }
 }
@@ -305,10 +380,10 @@ impl KeyCombo {
         if let Some(w) = modifiers.windows(2).find(|w| w[0] == w[1]) {
             return Err(KeyParseError::DuplicateModifier(w[0].name().to_owned()));
         }
-        if let Key::Modifier(m) = key {
-            if modifiers.contains(&m) {
-                return Err(KeyParseError::DuplicateModifier(m.name().to_owned()));
-            }
+        if let Key::Modifier(m) = key
+            && modifiers.contains(&m)
+        {
+            return Err(KeyParseError::DuplicateModifier(m.name().to_owned()));
         }
         Ok(Self { modifiers, key })
     }
@@ -388,19 +463,37 @@ pub enum KeyParseError {
 mod tests {
     use super::*;
 
+    fn click(x: i32, y: i32) -> Action {
+        Action::Click {
+            at: Point::new(x, y),
+            button: MouseButton::Left,
+            modifiers: vec![],
+        }
+    }
+
     #[test]
     fn action_json_round_trip() {
         let actions = [
+            click(10, 20),
             Action::Click {
-                at: Point::new(10, 20),
+                at: Point::new(1, 1),
                 button: MouseButton::Left,
+                modifiers: vec![Modifier::Shift, Modifier::Meta],
             },
             Action::DoubleClick {
                 at: Point::new(-5, 0),
                 button: MouseButton::Right,
+                modifiers: vec![],
             },
             Action::Move {
                 to: Point::new(1, 2),
+                modifiers: vec![],
+                duration_ms: 0,
+            },
+            Action::Move {
+                to: Point::new(1, 2),
+                modifiers: vec![Modifier::Alt],
+                duration_ms: 750,
             },
             Action::Type {
                 text: "hello\nworld".into(),
@@ -412,6 +505,7 @@ mod tests {
                 at: Point::new(0, 0),
                 dx: 0,
                 dy: -3,
+                modifiers: vec![Modifier::Ctrl],
             },
             Action::FocusWindow {
                 window: WindowId(0xBEEF),
@@ -436,12 +530,27 @@ mod tests {
         );
 
         let a: Action = serde_json::from_str(r#"{"action":"click","at":{"x":1,"y":2}}"#).unwrap();
+        assert_eq!(a, click(1, 2));
+        // Empty/zero optional fields are omitted on the wire.
         assert_eq!(
-            a,
-            Action::Click {
-                at: Point::new(1, 2),
-                button: MouseButton::Left
-            }
+            serde_json::to_value(click(1, 2)).unwrap(),
+            serde_json::json!({"action": "click", "at": {"x": 1, "y": 2}, "button": "left"})
+        );
+
+        let m: Action = serde_json::from_str(
+            r#"{"action":"move","to":{"x":3,"y":4},"modifiers":["Cmd","option"],"duration_ms":200}"#,
+        )
+        .unwrap();
+        assert_eq!(m.modifiers(), &[Modifier::Meta, Modifier::Alt]);
+        assert_eq!(
+            serde_json::to_value(&m).unwrap()["modifiers"],
+            serde_json::json!(["meta", "alt"])
+        );
+        assert!(
+            serde_json::from_str::<Action>(
+                r#"{"action":"click","at":{"x":1,"y":2},"modifiers":["hyper"]}"#
+            )
+            .is_err()
         );
     }
 
@@ -506,24 +615,36 @@ mod tests {
             .validate()
             .is_ok()
         );
+        let scroll = |dx, dy| Action::Scroll {
+            at: Point::default(),
+            dx,
+            dy,
+            modifiers: vec![],
+        };
+        assert_eq!(scroll(0, 0).validate(), Err(ActionError::ZeroScroll));
+        assert!(scroll(1, 0).validate().is_ok());
+
+        let mv = |modifiers, duration_ms| Action::Move {
+            to: Point::default(),
+            modifiers,
+            duration_ms,
+        };
+        assert!(mv(vec![], MAX_MOVE_DURATION_MS).validate().is_ok());
+        assert!(matches!(
+            mv(vec![], MAX_MOVE_DURATION_MS + 1).validate(),
+            Err(ActionError::MoveTooLong { .. })
+        ));
         assert_eq!(
-            Action::Scroll {
-                at: Point::default(),
-                dx: 0,
-                dy: 0
-            }
-            .validate(),
-            Err(ActionError::ZeroScroll)
+            mv(vec![Modifier::Shift, Modifier::Ctrl, Modifier::Shift], 0).validate(),
+            Err(ActionError::DuplicateModifier(Modifier::Shift))
         );
-        assert!(
-            Action::Scroll {
-                at: Point::default(),
-                dx: 1,
-                dy: 0
-            }
-            .validate()
-            .is_ok()
-        );
+        assert_eq!(click(0, 0).modifiers(), &[] as &[Modifier]);
+    }
+
+    #[test]
+    fn unmapped_keys_display_but_never_parse() {
+        assert_eq!(Key::Unmapped(179).to_string(), "unmapped:179");
+        assert!("unmapped:179".parse::<Key>().is_err());
     }
 
     #[test]

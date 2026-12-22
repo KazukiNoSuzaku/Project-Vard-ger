@@ -8,7 +8,7 @@ use vardoger_core::{
     Action, DaemonState, DisplayId, FrameSpec, Key, Modifier, MouseButton, Point, Rect, RgbaFrame,
     Timestamp, WindowId,
 };
-use vardoger_platform::mock::{InjectorCall, MockOp};
+use vardoger_platform::mock::{InjectorCall, MockOp, Trigger};
 use vardoger_platform::{
     Annotation, AnnotationStyle, ConfirmId, ConfirmPrompt, DesktopBackend, DisplayInfo,
     HudEventKind, HudStatus, InputEvent, InputOrigin, MockBackend, OriginVerification,
@@ -274,7 +274,9 @@ fn injected_events_echo_as_synthetic() {
     assert_eq!(
         events[0].kind,
         PhysicalEventKind::PointerMoved {
-            to: Point::new(1, 1)
+            to: Point::new(1, 1),
+            dx: 1,
+            dy: 1
         }
     );
     assert_eq!(
@@ -291,6 +293,8 @@ fn physical_events_are_tagged_physical_and_timestamped() {
     let rx = b.monitor().subscribe().unwrap();
     mock.emit_physical(PhysicalEventKind::PointerMoved {
         to: Point::new(3, 4),
+        dx: 3,
+        dy: 4,
     });
     mock.advance(Duration::from_millis(120));
     mock.emit_physical(PhysicalEventKind::KeyPressed { key: Key::escape() });
@@ -356,6 +360,7 @@ fn prompt(id: u64) -> ConfirmPrompt {
         action: Action::Click {
             at: Point::new(1, 1),
             button: MouseButton::Left,
+            modifiers: vec![],
         },
         summary: "Submit form".into(),
     }
@@ -510,4 +515,74 @@ fn backend_is_object_safe_and_shareable_across_threads() {
         .unwrap()
         .map(|w| assert_eq!(w, 1280))
         .unwrap();
+}
+
+// ---- scheduled input, clock, and injector extras ----
+
+#[test]
+fn scheduled_input_fires_after_n_injects() {
+    let (mock, b) = backend();
+    let rx = b.monitor().subscribe().unwrap();
+    mock.schedule_input(
+        Trigger::AfterInjects(2),
+        InputOrigin::Physical,
+        PhysicalEventKind::KeyPressed { key: Key::escape() },
+    );
+    let physical = |rx: &std::sync::mpsc::Receiver<vardoger_platform::PhysicalEvent>| {
+        rx.try_iter()
+            .filter(|e| e.origin == InputOrigin::Physical)
+            .count()
+    };
+    b.injector()
+        .inject(&InputEvent::PointerMove {
+            to: Point::new(1, 1),
+        })
+        .unwrap();
+    assert_eq!(physical(&rx), 0);
+    b.injector()
+        .inject(&InputEvent::PointerMove {
+            to: Point::new(2, 2),
+        })
+        .unwrap();
+    assert_eq!(physical(&rx), 1);
+    assert_eq!(mock.inject_count(), 2);
+}
+
+#[test]
+fn scheduled_input_fires_when_clock_reaches_time_including_backend_sleep() {
+    let (mock, b) = backend();
+    let rx = b.monitor().subscribe().unwrap();
+    mock.schedule_input(
+        Trigger::AtTime(Timestamp::from_millis(100)),
+        InputOrigin::Physical,
+        PhysicalEventKind::PointerMoved {
+            to: Point::new(50, 50),
+            dx: 50,
+            dy: 50,
+        },
+    );
+    b.sleep(Duration::from_millis(99));
+    assert_eq!(rx.try_iter().count(), 0);
+    assert_eq!(b.now(), Timestamp::from_millis(99));
+    b.sleep(Duration::from_millis(1));
+    let e = rx.try_recv().unwrap();
+    assert_eq!(e.at, Timestamp::from_millis(100));
+    assert_eq!(mock.pointer(), Point::new(50, 50));
+}
+
+#[test]
+fn injector_reports_pointer_held_keys_and_os_modifiers() {
+    let (_, b) = backend();
+    let inj = b.injector();
+    inj.inject(&InputEvent::PointerMove {
+        to: Point::new(7, 8),
+    })
+    .unwrap();
+    inj.inject(&key(SHIFT, PressState::Down)).unwrap();
+    inj.inject(&key(Key::Char('a'), PressState::Down)).unwrap();
+    assert_eq!(inj.pointer_position().unwrap(), Point::new(7, 8));
+    assert_eq!(inj.held_keys(), vec![SHIFT, Key::Char('a')]);
+    assert_eq!(inj.os_modifier_state(), Some(vec![Modifier::Shift]));
+    inj.release_all().unwrap();
+    assert_eq!(inj.os_modifier_state(), Some(vec![]));
 }

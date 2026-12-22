@@ -1,0 +1,20 @@
+[package]
+name = "vardoger-encode"
+description = "Zero-copy downscale + JPEG encoding of RgbaFrames."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vardoger-core.workspace = true
+thiserror.workspace = true
+fast_image_resize = { version = "6", default-features = false, features = ["std", "only_u8x4"] }
+jpeg-encoder = "0.7"
+
+[dev-dependencies]
+zune-jpeg = "0.5"
+
+[lints]
+workspace = true
