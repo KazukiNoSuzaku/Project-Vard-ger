@@ -12,10 +12,10 @@ use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType, kCFBooleanTrue};
 use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, ns_string};
-use vardoger_core::WindowId;
+use vardoger_core::{Rect, WindowId};
 
 use super::BACKEND;
-use crate::{PlatformError, Result};
+use crate::{PlatformError, Result, WindowInfo};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -72,6 +72,105 @@ pub(crate) fn own_windows_on_screen() -> Result<usize> {
                 .is_some_and(|n| n.as_i32() == pid)
         })
         .count())
+}
+
+type WindowDict = NSDictionary<NSString, AnyObject>;
+
+fn number(info: &WindowDict, key: &NSString) -> Option<objc2::rc::Retained<NSNumber>> {
+    info.objectForKey(key)
+        .and_then(|n| n.downcast::<NSNumber>().ok())
+}
+
+fn string(info: &WindowDict, key: &NSString) -> Option<String> {
+    info.objectForKey(key)
+        .and_then(|n| n.downcast::<NSString>().ok())
+        .map(|s| s.to_string())
+}
+
+fn bounds(info: &WindowDict) -> Option<Rect> {
+    let dict = info
+        .objectForKey(ns_string!("kCGWindowBounds"))?
+        .downcast::<NSDictionary>()
+        .ok()?;
+    // SAFETY: kCGWindowBounds is a CFDictionary of CFString -> CFNumber.
+    let dict: &WindowDict = unsafe { &*objc2::rc::Retained::as_ptr(&dict).cast() };
+    let f = |k: &NSString| number(dict, k).map(|n| n.as_f64());
+    // Window bounds are small finite point values; rounding to i32/u32 is intended.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Some(Rect::new(
+        f(ns_string!("X"))?.round() as i32,
+        f(ns_string!("Y"))?.round() as i32,
+        f(ns_string!("Width"))?.max(0.0).round() as u32,
+        f(ns_string!("Height"))?.max(0.0).round() as u32,
+    ))
+}
+
+/// The `CGWindowID` of the focused window of the frontmost app, and that app's pid.
+fn focused() -> (Option<u64>, Option<i32>) {
+    // SAFETY: creating the system-wide AX element is always valid.
+    let system = unsafe { AXUIElement::new_system_wide() };
+    let Ok(app) = copy_attribute(&system, "AXFocusedApplication") else {
+        return (None, None);
+    };
+    let Some(app) = app.downcast_ref::<AXUIElement>() else {
+        return (None, None);
+    };
+    let mut pid: i32 = 0;
+    // SAFETY: valid element and out-pointer.
+    let pid = (unsafe { app.pid(NonNull::from(&mut pid)) } == AXError::Success).then_some(pid);
+    let window = copy_attribute(app, "AXFocusedWindow").ok().and_then(|w| {
+        let w = w.downcast_ref::<AXUIElement>()?;
+        let mut wid = 0u32;
+        // SAFETY: valid element and out-pointer.
+        (unsafe { _AXUIElementGetWindow(w, &raw mut wid) } == AXError::Success)
+            .then_some(u64::from(wid))
+    });
+    (window, pid)
+}
+
+/// Normal (layer 0) on-screen windows of other processes, front to back.
+pub(crate) fn windows() -> Result<Vec<WindowInfo>> {
+    let own = i32::try_from(std::process::id()).unwrap_or(-1);
+    let list = CGWindowListCopyWindowInfo(
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
+        0,
+    )
+    .ok_or_else(|| backend_err("CGWindowListCopyWindowInfo returned nothing"))?;
+    // SAFETY: as in `owner_pid`.
+    let list: &NSArray<WindowDict> = unsafe { &*CFRetained::as_ptr(&list).as_ptr().cast() };
+    let (ax_window, ax_pid) = focused();
+    let mut out: Vec<WindowInfo> = list
+        .iter()
+        .filter_map(|info| {
+            let layer = number(&info, ns_string!("kCGWindowLayer"))?.as_i64();
+            let pid = number(&info, ns_string!("kCGWindowOwnerPID"))?.as_i32();
+            if layer != 0 || pid == own {
+                return None;
+            }
+            let bounds = bounds(&info)?;
+            if bounds.width < 2 || bounds.height < 2 {
+                return None;
+            }
+            Some(WindowInfo {
+                id: WindowId(u64::from(
+                    number(&info, ns_string!("kCGWindowNumber"))?.as_u32(),
+                )),
+                app: string(&info, ns_string!("kCGWindowOwnerName")).unwrap_or_default(),
+                title: string(&info, ns_string!("kCGWindowName")).filter(|t| !t.is_empty()),
+                pid,
+                bounds,
+                focused: false,
+            })
+        })
+        .collect();
+    // Prefer AX's exact focused window; else the frontmost window of the focused app.
+    let target = ax_window
+        .and_then(|id| out.iter().position(|w| w.id.0 == id))
+        .or_else(|| ax_pid.and_then(|pid| out.iter().position(|w| w.pid == pid)));
+    if let Some(i) = target {
+        out[i].focused = true;
+    }
+    Ok(out)
 }
 
 fn ax_check(err: AXError, what: &str) -> Result<()> {

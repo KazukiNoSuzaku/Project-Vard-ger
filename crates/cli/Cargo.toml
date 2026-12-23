@@ -16,8 +16,12 @@ vardoger-core.workspace = true
 vardoger-platform.workspace = true
 vardoger-encode.workspace = true
 vardoger-daemon.workspace = true
+vardoger-mcp.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# preserve_order keeps the user's key order when merging into .mcp.json.
+serde_json = { workspace = true, features = ["preserve_order"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter"] }
 clap = { version = "4", features = ["derive"] }
 
 [lints]

@@ -64,6 +64,22 @@ impl DisplayInfo {
     }
 }
 
+/// An on-screen application window (never one of vardoger's own HUD windows).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WindowInfo {
+    /// Stable id, usable with [`Action::FocusWindow`].
+    pub id: WindowId,
+    /// Owning application's name.
+    pub app: String,
+    /// Window title, if the OS reveals it (macOS needs screen-recording permission).
+    pub title: Option<String>,
+    pub pid: i32,
+    /// Position and size in logical desktop coordinates.
+    pub bounds: Rect,
+    /// Whether this is the focused window of the frontmost application.
+    pub focused: bool,
+}
+
 pub trait ScreenCapturer: Send + Sync {
     /// Connected displays.
     ///
@@ -71,6 +87,12 @@ pub trait ScreenCapturer: Send + Sync {
     /// [`PlatformError::PermissionDenied`] if screen-recording permission is missing,
     /// or a backend error.
     fn displays(&self) -> Result<Vec<DisplayInfo>>;
+
+    /// Normal application windows on screen, front to back, excluding the HUD.
+    ///
+    /// # Errors
+    /// A backend error.
+    fn windows(&self) -> Result<Vec<WindowInfo>>;
 
     /// Capture one frame of `display`. The HUD must never appear in it.
     ///

@@ -1,8 +1,10 @@
 //! `vardoger`: command-line entry point.
 
 mod bench;
+mod connect;
 mod doctor;
 mod hudtest;
+mod mcp_cmd;
 mod output;
 mod selftest;
 
@@ -46,6 +48,19 @@ enum Command {
         #[command(subcommand)]
         target: SelftestTarget,
     },
+    /// Serve the desktop tools to a coding agent over stdio MCP.
+    Mcp(mcp_cmd::McpArgs),
+    /// Register `vardoger mcp` with a coding agent.
+    Connect {
+        #[command(subcommand)]
+        target: ConnectTarget,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConnectTarget {
+    /// Add vardoger to Claude Code's MCP servers (keeps all existing servers and env).
+    ClaudeCode(connect::ClaudeCodeArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -115,6 +130,11 @@ fn run(cli: Cli) -> CliResult {
         Command::Selftest {
             target: SelftestTarget::Confirm(args),
         } => with_ui(move || hudtest::confirm(&args)),
+        Command::Mcp(args) if args.backend == BackendChoice::Mock => mcp_cmd::serve(&args),
+        Command::Mcp(args) => with_ui(move || mcp_cmd::serve(&args)),
+        Command::Connect {
+            target: ConnectTarget::ClaudeCode(args),
+        } => connect::claude_code(&args),
     }
 }
 

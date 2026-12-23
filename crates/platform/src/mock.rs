@@ -31,7 +31,7 @@ use crate::{
     Annotation, ConfirmId, ConfirmPrompt, DesktopBackend, DisplayInfo, HudButton, HudEvent,
     HudEventKind, HudOverlay, HudStatus, InputEvent, InputInjector, InputOrigin,
     OriginVerification, PhysicalEvent, PhysicalEventKind, PhysicalInputMonitor, PlatformError,
-    PressState, Result, ScreenCapturer,
+    PressState, Result, ScreenCapturer, WindowInfo,
 };
 
 const BACKEND: &str = "mock";
@@ -74,6 +74,7 @@ struct Scheduled {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MockOp {
     Displays,
+    Windows,
     Capture,
     Inject,
     Focus,
@@ -577,6 +578,33 @@ impl ScreenCapturer for MockBackend {
         let mut s = self.lock();
         s.take_failure(MockOp::Displays)?;
         Ok(s.displays.clone())
+    }
+
+    /// Open windows as `Mock Window N` of `MockApp`, each 200x100 points at
+    /// (40·N, 30·N); the focused one (if any) first.
+    fn windows(&self) -> Result<Vec<WindowInfo>> {
+        let mut s = self.lock();
+        s.take_failure(MockOp::Windows)?;
+        let info = |id: WindowId, focused: bool| {
+            let n = i32::try_from(id.0).unwrap_or(0);
+            WindowInfo {
+                id,
+                app: "MockApp".into(),
+                title: Some(format!("Mock Window {}", id.0)),
+                pid: 1000,
+                bounds: Rect::new(40 * n, 30 * n, 200, 100),
+                focused,
+            }
+        };
+        let focused = s.focused;
+        let mut out: Vec<WindowInfo> = focused.into_iter().map(|id| info(id, true)).collect();
+        out.extend(
+            s.windows
+                .iter()
+                .filter(|id| Some(**id) != focused)
+                .map(|id| info(*id, false)),
+        );
+        Ok(out)
     }
 
     fn capture(&self, display: DisplayId) -> Result<Arc<RgbaFrame>> {

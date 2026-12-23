@@ -44,12 +44,13 @@ use std::time::Duration;
 
 use thiserror::Error;
 use vardoger_core::{
-    Action, ActionError, DaemonState, Key, MouseButton, NamedKey, RiskLevel, SafetyConfig,
-    Timestamp, classify_risk, destructive_reason,
+    Action, ActionError, DaemonState, DisplayId, Key, MouseButton, NamedKey, RgbaFrame, RiskLevel,
+    SafetyConfig, Timestamp, classify_risk, destructive_reason,
 };
 use vardoger_platform::{
-    ConfirmId, ConfirmPrompt, DesktopBackend, HudEvent, HudEventKind, HudStatus, InputOrigin,
-    OriginVerification, PhysicalEvent, PhysicalEventKind, PlatformError,
+    Annotation, ConfirmId, ConfirmPrompt, DesktopBackend, DisplayInfo, HudEvent, HudEventKind,
+    HudStatus, InputOrigin, OriginVerification, PhysicalEvent, PhysicalEventKind, PlatformError,
+    WindowInfo,
 };
 
 use confirm::Pending;
@@ -150,6 +151,24 @@ pub enum Reason {
     ConfirmUnavailable {
         id: ConfirmId,
     },
+}
+
+impl Reason {
+    /// Whether a human caused this transition (physical input or a HUD click), as
+    /// opposed to the caller or a timeout.
+    pub const fn is_human(&self) -> bool {
+        matches!(
+            self,
+            Self::PhysicalPointer { .. }
+                | Self::PhysicalKey { .. }
+                | Self::PhysicalButton { .. }
+                | Self::PhysicalScroll
+                | Self::DoubleEscape
+                | Self::StopClicked
+                | Self::ConfirmApproved { .. }
+                | Self::ConfirmCancelled { .. }
+        )
+    }
 }
 
 /// One state change, as recorded in [`Daemon::transitions`].
@@ -352,6 +371,56 @@ impl Daemon {
     /// Recent transitions, oldest first.
     pub fn transitions(&self) -> Vec<Transition> {
         lock(&self.inner).history.clone()
+    }
+
+    /// The most recent transition, if any.
+    pub fn last_transition(&self) -> Option<Transition> {
+        lock(&self.inner).history.last().cloned()
+    }
+
+    /// The confirm card currently waiting for the human, if any.
+    pub fn pending_confirm(&self) -> Option<ConfirmId> {
+        lock(&self.inner).pending.map(|p| p.id)
+    }
+
+    /// Whether the HUD can currently show annotations and confirm cards.
+    pub fn hud_available(&self) -> bool {
+        self.backend.hud().is_available()
+    }
+
+    // ---- observation (read-only; allowed in every state) ----
+
+    /// Connected displays.
+    ///
+    /// # Errors
+    /// A backend error (e.g. missing screen-recording permission).
+    pub fn displays(&self) -> Result<Vec<DisplayInfo>, DaemonError> {
+        Ok(self.backend.capturer().displays()?)
+    }
+
+    /// Capture `display`. The frame never contains the HUD.
+    ///
+    /// # Errors
+    /// A backend error.
+    pub fn capture(&self, display: DisplayId) -> Result<Arc<RgbaFrame>, DaemonError> {
+        Ok(self.backend.capturer().capture(display)?)
+    }
+
+    /// Application windows on screen, front to back.
+    ///
+    /// # Errors
+    /// A backend error.
+    pub fn windows(&self) -> Result<Vec<WindowInfo>, DaemonError> {
+        Ok(self.backend.capturer().windows()?)
+    }
+
+    /// Replace the HUD's annotations (empty clears them). Drawing never injects input,
+    /// so it is allowed in every state.
+    ///
+    /// # Errors
+    /// [`PlatformError::HudUnavailable`] or a backend error.
+    pub fn annotate(&self, annotations: &[Annotation]) -> Result<(), DaemonError> {
+        Ok(self.backend.hud().set_annotations(annotations)?)
     }
 
     /// Where a HUD button is on screen, if shown (read-only; for self-tests).

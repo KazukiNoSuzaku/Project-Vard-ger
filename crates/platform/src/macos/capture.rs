@@ -38,7 +38,7 @@ use vardoger_core::{DisplayId, FrameSpec, RgbaFrame, Timestamp};
 
 use super::{BACKEND, PERMISSION_HINT, SendBox, displays, hud, permissions};
 use crate::report::PermissionStatus;
-use crate::{DisplayInfo, PlatformError, Result, ScreenCapturer, clock};
+use crate::{DisplayInfo, PlatformError, Result, ScreenCapturer, WindowInfo, clock};
 
 const SCK_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
@@ -494,6 +494,10 @@ impl MacCapturer {
 impl ScreenCapturer for MacCapturer {
     fn displays(&self) -> Result<Vec<DisplayInfo>> {
         displays::displays()
+    }
+
+    fn windows(&self) -> Result<Vec<WindowInfo>> {
+        super::window::windows()
     }
 
     fn capture(&self, display: DisplayId) -> Result<Arc<RgbaFrame>> {
